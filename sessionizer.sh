@@ -1,134 +1,198 @@
 #!/usr/bin/env bash
-#
-# rex-sessionizer picker. Started by init.lua in a floating terminal; see
-# that file for the Lua side.
-#
-#   sessionizer.sh --work-dir DIR [--current LABEL]
-#   sessionizer.sh --work-dir DIR [--current LABEL] --list
-#
-# Basic behavior:
-# - Lists directories inside the work dir as options in a fuzzy picker (fzf)
-# - Hands the chosen directory to Rex with `rex do sessionizer_go`, which
-#   creates or finds the session and asks the app to show it (this needs
-#   Remote Control on in Rex → Settings → Rex Server)
-# - Current session is always placed at the bottom of the list for easy switching
-#
-# Smart nested directory handling:
-# - If the current project only contains subdirectories (no files),
-#   those subdirectories are shown at the top of the picker
-# - If the current project's parent only contains directories,
-#   all sibling directories are shown at the top
-# - Top-level work directories are always available at the bottom of the list
-#
-# Example structure:
-#   ~/work/
-#   ├── project1/
-#   └── project2/
-#       ├── project2-fe/
-#       └── project2-be/
-#
-# Picker shows:
-# - When not in project2: project1, project2
-# - When in project2 or its subdirectories: project2-fe, project2-be, project1, project2
-#
-# --list prints the candidates in picker order, one absolute path per line,
-# and exits. The native picker (picker = "native" in init.lua) lists these in
-# Rex's command palette; it also helps with debugging.
+
+# rex-sessionizer picker.
+# Supports multiple work directories and streaming fzf input.
 
 set -euo pipefail
 
-work_dir="$HOME/work"
+work_dirs=()
+work_dirs_provided=false
 current=""
 list_only=false
 
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --work-dir) work_dir=$2; shift 2 ;;
-        --current)  current=$2;  shift 2 ;;
-        --list)     list_only=true; shift ;;
-        *) echo "sessionizer: unknown option: $1" >&2; exit 2 ;;
+        --work-dir)
+            [[ $# -ge 2 ]] || {
+                echo "sessionizer: --work-dir requires a directory" >&2
+                exit 2
+            }
+            work_dirs+=("$2")
+            work_dirs_provided=true
+            shift 2
+            ;;
+        --current)
+            current=$2
+            shift 2
+            ;;
+        --list)
+            list_only=true
+            shift
+            ;;
+        *)
+            echo "sessionizer: unknown option: $1" >&2
+            exit 2
+            ;;
     esac
 done
-work_dir=${work_dir%/}
 
-# Functions
+# Default work directory.
+if ! $work_dirs_provided; then
+    work_dirs=("$HOME/work")
+fi
+
+# Normalize and validate.
+normalized_dirs=()
+
+for dir in "${work_dirs[@]}"; do
+    [[ "$dir" == "~/"* ]] && dir="$HOME/${dir#\~/}"
+    dir=${dir%/}
+
+    if [[ -d "$dir" ]]; then
+        normalized_dirs+=("$dir")
+    else
+        echo "sessionizer: directory does not exist: $dir" >&2
+    fi
+done
+
+if [[ ${#normalized_dirs[@]} -eq 0 ]]; then
+    echo "sessionizer: no valid work directories found" >&2
+    exit 1
+fi
+
+work_dirs=("${normalized_dirs[@]}")
+
+# Check whether a directory contains only directories.
+# A single filesystem scan replaces the previous two find calls.
 has_only_directories() {
     local dir=$1
-    # Count non-directory items *excluding* .DS_Store
-    local non_dirs
-    non_dirs=$(find "$dir" -mindepth 1 -maxdepth 1 ! -type d ! -name ".DS_Store" 2>/dev/null | wc -l)
+    local entry
+    local has_dir=false
 
-    # True if: no non-dir items AND at least one subdirectory exists
-    [[ $non_dirs -eq 0 ]] && [[ -n "$(find "$dir" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)" ]]
-}
+    while IFS= read -r -d '' entry; do
+        [[ "$(basename "$entry")" == ".DS_Store" ]] && continue
 
-subdirectories() {
-    find "$1" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -f
-}
-
-get_top_level_directories() {
-    subdirectories "$work_dir"
-}
-
-# The directory of the current session: the one (up to two levels deep) whose
-# name is the session's label.
-find_current_directory() {
-    local label=$1
-    [[ -z $label ]] && return 0
-    find "$work_dir" -mindepth 1 -maxdepth 2 -type d 2>/dev/null | while IFS= read -r dir; do
-        if [[ "$(basename "$dir")" == "$label" ]]; then
-            echo "$dir"
-            return
+        if [[ -d "$entry" && ! -L "$entry" ]]; then
+            has_dir=true
+        else
+            return 1
         fi
+    done < <(
+        find "$dir" -mindepth 1 -maxdepth 1 -print0 2>/dev/null
+    )
+
+    [[ "$has_dir" == true ]]
+}
+
+# Stream immediate subdirectories.
+# Intentionally does not sort: sorting would buffer the entire directory.
+subdirectories() {
+    find "$1" -mindepth 1 -maxdepth 1 -type d -print 2>/dev/null
+}
+
+# Stream projects from all configured roots.
+get_top_level_directories() {
+    local dir
+
+    for dir in "${work_dirs[@]}"; do
+        subdirectories "$dir"
     done
 }
 
-find_work_directories() {
-    local current_dir=$1
+# Check whether a directory is one of our configured roots.
+is_work_root() {
+    local dir=$1
+    local root
 
-    # If not in a project, just show top-level directories
-    if [[ -z $current_dir ]]; then
-        get_top_level_directories
-        return
-    fi
+    for root in "${work_dirs[@]}"; do
+        [[ "$dir" == "$root" ]] && return 0
+    done
 
-    local parent_dir
-    parent_dir=$(dirname "$current_dir")
-    local context_dirs=""
-
-    # Check if current directory only has subdirectories
-    if has_only_directories "$current_dir"; then
-        # Show subdirectories of current directory
-        context_dirs=$(subdirectories "$current_dir")
-    # Check if parent only has directories and parent is not work root
-    elif [[ "$parent_dir" != "$work_dir" ]] && has_only_directories "$parent_dir"; then
-        # Show sibling directories (including current)
-        context_dirs=$(subdirectories "$parent_dir")
-    fi
-
-    # If we have context directories, show them first, then top-level
-    if [[ -n $context_dirs ]]; then
-        printf "%s\n%s\n" "$context_dirs" "$(get_top_level_directories)"
-    else
-        get_top_level_directories
-    fi
+    return 1
 }
 
-# Candidates in picker order: context dirs, top-level dirs, current dir last.
+# Find the current session directory.
+# Prefer a direct path lookup, avoiding a filesystem scan when the
+# session label already contains its full path.
+find_current_directory() {
+    local label=$1
+    local root
+    local dir
+
+    [[ -z "$label" ]] && return 0
+
+    local expanded="$label"
+
+    if [[ "$expanded" == "~/"* ]]; then
+        expanded="$HOME/${expanded#\~/}"
+    fi
+
+    if [[ -d "$expanded" ]]; then
+        for root in "${work_dirs[@]}"; do
+            case "$expanded/" in
+                "$root/"*)
+                    printf '%s\n' "$expanded"
+                    return
+                    ;;
+            esac
+        done
+    fi
+
+    # Backward compatibility with basename-only session labels.
+    for root in "${work_dirs[@]}"; do
+        while IFS= read -r dir; do
+            if [[ "$(basename "$dir")" == "$label" ]]; then
+                printf '%s\n' "$dir"
+                return
+            fi
+        done < <(
+            find "$root" -mindepth 1 -maxdepth 2 -type d 2>/dev/null
+        )
+    done
+}
+
+# Produce candidates incrementally.
 candidates() {
     local current_dir=$1
-    local all_dirs
-    all_dirs=$(find_work_directories "$current_dir")
 
-    if [[ -n $current_dir ]] && grep -qxF "$current_dir" <<< "$all_dirs"; then
-        grep -vxF "$current_dir" <<< "$all_dirs" || true
-        echo "$current_dir"
-    else
-        echo "$all_dirs"
-    fi
+    {
+        if [[ -n "$current_dir" ]]; then
+            local parent_dir
+            parent_dir=$(dirname "$current_dir")
+
+            if has_only_directories "$current_dir"; then
+                subdirectories "$current_dir"
+
+            elif ! is_work_root "$parent_dir" &&
+                 has_only_directories "$parent_dir"; then
+                subdirectories "$parent_dir"
+            fi
+        fi
+
+        get_top_level_directories
+
+    } | awk -v current="$current_dir" '
+        {
+            if ($0 == current) {
+                current_found = 1
+                next
+            }
+
+            if (!seen[$0]++) {
+                print
+                fflush()
+            }
+        }
+
+        END {
+            if (current != "") {
+                print current
+                fflush()
+            }
+        }
+    '
 }
 
-# Main script
 main() {
     local current_dir
     current_dir=$(find_current_directory "$current")
@@ -139,20 +203,24 @@ main() {
     fi
 
     local header="Switch project"
-    [[ -n $current ]] && header="Current session: $current"
+    [[ -n "$current" ]] && header="Current session: $current"
 
     local selected
-    selected=$(candidates "$current_dir" | sed "s|^$HOME/||" |
-        fzf --header="$header" --prompt="project> ") || true
 
-    [[ -z $selected ]] && return
-    [[ $selected == /* ]] || selected="$HOME/$selected"
+    selected=$(
+        candidates "$current_dir" |
+            sed "s|^$HOME/||" |
+            fzf --header="$header" --prompt="project> "
+    ) || true
 
-    # shellcheck disable=SC1010
+    [[ -z "$selected" ]] && return
+
+    [[ "$selected" == /* ]] || selected="$HOME/$selected"
+
     if ! rex do sessionizer_go path="$selected" >/dev/null; then
         echo
         echo "Could not switch to $selected." >&2
-        echo "If the error above mentions Remote Control, turn it on in Rex → Settings → Rex Server." >&2
+        echo "If the error mentions Remote Control, enable it in Rex → Settings → Rex Server." >&2
         read -r -p "Press Enter to close…"
     fi
 }
