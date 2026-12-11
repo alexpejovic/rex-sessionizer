@@ -15,6 +15,8 @@ local HOME = "/home/me"
 local WORK = HOME .. "/work"
 local SCRIPT = "/opt/sessionizer/sessionizer.sh"
 local APP, API, API_FE = WORK .. "/app", WORK .. "/api", WORK .. "/api/api-fe"
+-- Sessions are labelled with their directory's ~ path.
+local APP_LABEL, API_LABEL = "~/work/app", "~/work/api"
 
 -- What sessionizer.sh --list prints. A test changes a field to change it.
 local listing
@@ -77,10 +79,10 @@ end
 
 do
   local M = fresh{ picker = "float" }
-  local result = M.open(key_ctx("app"))
+  local result = M.open(key_ctx(APP_LABEL))
   t.check("float opens the fzf float without asking or listing",
     #questions() == 0 and #fake:commands() == 0 and result.layer_id
-      and t.same_list(float_args(), { "--work-dir", WORK, "--current", "app" }), t.show(float_args() or {}))
+      and t.same_list(float_args(), { "--work-dir", WORK, "--current", APP_LABEL }), t.show(float_args() or {}))
 end
 
 do
@@ -103,9 +105,9 @@ t.section("when Rex can't ask in the palette")
 do
   local M = fresh()
   rex.ui = nil
-  M.open(key_ctx("app"))
+  M.open(key_ctx(APP_LABEL))
   t.check("a Rex without rex.ui gets the fzf float, with a warning",
-    t.same_list(float_args(), { "--work-dir", WORK, "--current", "app" }) and #fake:warnings() == 1,
+    t.same_list(float_args(), { "--work-dir", WORK, "--current", APP_LABEL }) and #fake:warnings() == 1,
     t.show(fake:warnings()))
 end
 
@@ -146,17 +148,17 @@ t.section("what the picker lists")
 
 do
   local M = fresh()
-  fake:add_session("api")
-  M.open(key_ctx("app"))
+  fake:add_session(API_LABEL)
+  M.open(key_ctx(APP_LABEL))
   local prompt = question()
   local cmd = fake:commands()[1]
   t.check("lists with sessionizer.sh --list for the current session",
-    cmd and t.same_list(cmd.argv, { SCRIPT, "--work-dir", WORK, "--current", "app", "--list" }),
+    cmd and t.same_list(cmd.argv, { SCRIPT, "--work-dir", WORK, "--current", APP_LABEL, "--list" }),
     cmd and t.show(cmd.argv))
   t.check("in the script's order, by absolute path",
     t.same_list(item_field("id"), { API_FE, APP, API }), t.show(item_field("id")))
-  t.check("titled relative to work_dir",
-    t.same_list(item_field("title"), { "api/api-fe", "app", "api" }), t.show(item_field("title")))
+  t.check("titled with their ~ path",
+    t.same_list(item_field("title"), { "~/work/api/api-fe", "~/work/app", "~/work/api" }), t.show(item_field("title")))
   t.check("marks the current project and the ones with a session",
     t.same_list(item_field("detail"), { "-", "current", "open" }), t.show(item_field("detail")))
   t.check("each with a folder, and no typed answers",
@@ -196,10 +198,10 @@ t.section("what a pick does")
 do
   local M = fresh()
   fake:answer(API_FE)
-  local result = M.open(key_ctx("app"))
+  local result = M.open(key_ctx(APP_LABEL))
   local created = fake:session(result.session_id)
-  t.check("a project without a session gets one, labelled after its directory",
-    result.created and result.path == API_FE and created and created.label == "api-fe")
+  t.check("a project without a session gets one, labelled with its ~ path",
+    result.created and result.path == API_FE and created and created.label == "~/work/api/api-fe")
   t.check("and the app shows it, with no float and no Remote Control",
     t.same_list(fake:selected(), { result.session_id }) and #fake:calls_to("client.queue") == 1
       and #fake:calls_to("client.perform") == 0 and #floats() == 0, t.show(fake:selected()))
@@ -207,9 +209,9 @@ end
 
 do
   local M = fresh()
-  local existing = fake:add_session("api")
+  local existing = fake:add_session(API_LABEL)
   fake:answer(API)
-  local result = M.open(key_ctx("app"))
+  local result = M.open(key_ctx(APP_LABEL))
   t.check("a project with a session switches to it",
     not result.created and result.session_id == existing and #fake:calls_to("session.create") == 0
       and t.same_list(fake:selected(), { existing }))
@@ -231,6 +233,49 @@ do
   local perform = fake:calls_to("client.perform")[1]
   t.check("run from the CLI, the switch goes through client.perform",
     perform and perform.args.client_id == app.client_id and t.same_list(fake:selected(), { result.session_id }))
+end
+
+--------------------------------------------------------------------------------
+t.section("more than one work dir")
+--------------------------------------------------------------------------------
+
+local OSS = HOME .. "/oss"
+
+do
+  local M = fresh{ work_dir = nil, work_dirs = { "~/work", "~/oss/" } }
+  fake.dirs[OSS] = true
+  M.open(key_ctx(APP_LABEL))
+  local cmd = fake:commands()[1]
+  t.check("lists with a --work-dir for each, in order, without trailing slashes",
+    cmd and t.same_list(cmd.argv, { SCRIPT, "--work-dir", WORK, "--work-dir", OSS, "--current", APP_LABEL, "--list" }),
+    cmd and t.show(cmd.argv))
+end
+
+do
+  local M = fresh{ work_dir = nil, work_dirs = { "~/work", "~/oss" } }
+  listing.dirs = {}
+  M.open(key_ctx())
+  t.check("with nothing to list, names them all",
+    question().placeholder == "Nothing under ~/work, ~/oss", question().placeholder)
+end
+
+do
+  local M = fresh{ work_dir = nil, work_dirs = { "~/oss", "~/work" } }
+  M.open(key_ctx())
+  t.check("one missing work dir isn't an error; the script skips it", #fake:commands() == 1 and #questions() == 1)
+end
+
+do
+  local M = fresh{ work_dir = nil, work_dirs = "~/work" }
+  t.check("a single string is a list of one", t.same_list(M.options.work_dirs, { WORK }), t.show(M.options.work_dirs))
+end
+
+do
+  local M = fresh{ work_dir = nil, work_dirs = { "~/oss", "~/work" } }
+  fake.dirs[OSS .. "/app"] = true
+  fake.dirs[APP] = true
+  local result = M.go({ origin = "key", session_id = fake:add_session("home") }, "app")
+  t.check("a name is looked up in the work dirs in order", result.path == OSS .. "/app", result.path)
 end
 
 t.done()

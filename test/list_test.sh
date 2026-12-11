@@ -12,34 +12,63 @@ script=$root/sessionizer.sh
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/rex-sessionizer-test.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 w=$tmp/work
-mkdir -p "$w/project1" "$w/project2/project2-fe" "$w/project2/project2-be" "$w/zeta"
+o=$tmp/other
+mkdir -p "$w/project1" "$w/project2/project2-fe" "$w/project2/project2-be" "$w/zeta" "$o/Beta" "$o/alpha"
 touch "$w/project1/README.md" "$w/project2/project2-fe/package.json" "$w/project2/.DS_Store"
 
 failed=0
 
-# check LABEL CURRENT EXPECTED...
+# Run the script with HOME at the fixture, listing paths relative to it.
+list() {
+    HOME=$tmp "$script" "$@" --list 2>/dev/null | sed "s|^$tmp/||"
+}
+
+# check LABEL "SCRIPT ARGS" EXPECTED...
 check() {
-    local label=$1 current=$2
+    local label=$1 args=$2
     shift 2
     local expected got
     expected=$(printf '%s\n' "$@")
-    got=$("$script" --work-dir "$w" --current "$current" --list | sed "s|^$w/||")
-    # sed indents every line of the lists below, not just the first.
-    # shellcheck disable=SC2001
+    # The arguments are split on spaces on purpose; the fixture has none.
+    # shellcheck disable=SC2086
+    got=$(list $args)
     if [[ $got == "$expected" ]]; then
         echo "ok   $label"
     else
         echo "FAIL $label"
-        echo "  expected:"; sed 's/^/    /' <<<"$expected"
-        echo "  got:";      sed 's/^/    /' <<<"$got"
+        # sed indents every line of the lists below, not just the first.
+        # shellcheck disable=SC2001
+        { echo "  expected:"; sed 's/^/    /' <<<"$expected"
+          echo "  got:";      sed 's/^/    /' <<<"$got"; }
         failed=1
     fi
 }
 
-check "no current session"        ""          project1 project2 zeta
-check "current session last"      project1    project2 zeta project1
-check "subprojects first"         project2    project2/project2-be project2/project2-fe project1 zeta project2
-check "siblings first"            project2-fe project2/project2-be project1 project2 zeta project2/project2-fe
-check "unknown session"           nosuch      project1 project2 zeta
+W="--work-dir $w"
+check "no current session"       "$W"                                 work/project1 work/project2 work/zeta
+check "current session last"     "$W --current $w/project1"           work/project2 work/zeta work/project1
+check "subprojects first"        "$W --current $w/project2"           work/project2/project2-be work/project2/project2-fe work/project1 work/zeta work/project2
+check "siblings first"           "$W --current $w/project2/project2-fe" work/project2/project2-be work/project1 work/project2 work/zeta work/project2/project2-fe
+check "a ~/ label"               "$W --current ~/work/project1"        work/project2 work/zeta work/project1
+check "unknown session"          "$W --current $w/nosuch"              work/project1 work/project2 work/zeta
+check "a basename label isn't a path" "$W --current project1"          work/project1 work/project2 work/zeta
+check "a work dir isn't current" "$W --current $w"                     work/project1 work/project2 work/zeta
+check "the default work dir"     ""                                    work/project1 work/project2 work/zeta
+check "work dirs in order, each sorted ignoring case" \
+                                 "$W --work-dir $o --current $o/alpha" work/project1 work/project2 work/zeta other/Beta other/alpha
+check "a missing work dir is skipped" \
+                                 "--work-dir $tmp/nosuch --work-dir $o" other/alpha other/Beta
+
+if HOME=$tmp "$script" --work-dir "$tmp/nosuch" --list >/dev/null 2>&1; then
+    echo "FAIL no work dir that exists is an error"; failed=1
+else
+    echo "ok   no work dir that exists is an error"
+fi
+
+if HOME=$tmp "$script" --work-dir "$w" --current >/dev/null 2>&1; then
+    echo "FAIL --current without a label is an error"; failed=1
+else
+    echo "ok   --current without a label is an error"
+fi
 
 exit $failed
